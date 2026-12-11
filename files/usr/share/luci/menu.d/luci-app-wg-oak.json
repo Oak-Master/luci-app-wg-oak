@@ -1,0 +1,14 @@
+{
+	"admin/services/wg-oak": {
+		"title": "WG Oak",
+		"order": 35,
+		"action": {
+			"type": "view",
+			"path": "wg-oak/index"
+		},
+		"depends": {
+			"acl": [ "luci-app-wg-oak" ],
+			"uci": { "network": true }
+		}
+	}
+}

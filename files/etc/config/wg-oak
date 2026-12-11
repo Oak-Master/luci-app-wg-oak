@@ -1,0 +1,5 @@
+config settings 'settings'
+	option endpoint_host 'vpn.example.com'
+	option dns '10.66.66.1'
+	option mtu '1412'
+	option allowed_ips '0.0.0.0/0, ::/0'

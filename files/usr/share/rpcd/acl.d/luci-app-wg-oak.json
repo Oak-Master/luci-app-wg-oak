@@ -1,0 +1,25 @@
+{
+	"luci-app-wg-oak": {
+		"description": "Grant access to WG Oak (OpenWrt Access Keeper) LuCI panel",
+		"read": {
+			"ubus": {
+				"luci.wg_oak": [
+					"getState"
+				]
+			},
+			"uci": [ "network", "wg-oak", "ddns" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.wg_oak": [
+					"createPeer",
+					"togglePeer",
+					"deletePeer",
+					"getPeerConfig",
+					"saveSettings"
+				]
+			},
+			"uci": [ "network", "wg-oak" ]
+		}
+	}
+}

@@ -1,0 +1,524 @@
+'use strict';
+
+import { cursor } from 'uci';
+import { open, popen, unlink, chmod, access } from 'fs';
+
+const LOCK_PATH = '/var/lock/luci-wg-oak.lock';
+let _seq = 0;
+
+function isValidIface(s) {
+	return type(s) == 'string' && match(s, /^[a-zA-Z0-9_-]{1,15}$/) != null;
+}
+
+function isValidSection(s) {
+	return type(s) == 'string' && match(s, /^[a-zA-Z0-9_]{1,64}$/) != null;
+}
+
+function isValidWgKey(s) {
+	return type(s) == 'string' && match(s, /^[A-Za-z0-9+\/]{42}[AEIMQUYcgkosw048]=$/) != null;
+}
+
+function isValidCidr4(s) {
+	return type(s) == 'string' && match(s, /^(\d{1,3}\.){3}\d{1,3}(\/\d{1,2})?$/) != null;
+}
+
+function ipToInt(ip) {
+	const p = split(ip, '.');
+	if (length(p) != 4) return null;
+	let n = 0;
+	for (let i = 0; i < 4; i++) {
+		const b = int(p[i]);
+		if (b < 0 || b > 255) return null;
+		n = (n * 256) + b;
+	}
+	return n;
+}
+
+function intToIp(n) {
+	return sprintf('%d.%d.%d.%d',
+		(n >> 24) & 255,
+		(n >> 16) & 255,
+		(n >> 8) & 255,
+		n & 255);
+}
+
+function acquireLock() {
+	for (let i = 0; i < 20; i++) {
+		const f = open(LOCK_PATH, 'wx');
+		if (f) {
+			f.write(sprintf('%d\n', time()));
+			f.close();
+			return true;
+		}
+		sleep(100);
+	}
+	return false;
+}
+
+function releaseLock() {
+	unlink(LOCK_PATH);
+}
+
+function getTmpKeyPaths() {
+	system(['mkdir', '-p', '-m', '0700', '/var/run/wg-oak']);
+	_seq++;
+	const suffix = sprintf('%d_%d', time(), _seq);
+	return {
+		inPath: `/var/run/wg-oak/k_${suffix}.in`,
+		outPath: `/var/run/wg-oak/k_${suffix}.out`,
+		pskPath: `/var/run/wg-oak/p_${suffix}.psk`
+	};
+}
+
+function genFullKeys() {
+	const p1 = popen('wg genkey 2>/dev/null', 'r');
+	const priv = p1 ? trim(p1.read('all')) : '';
+	if (p1) p1.close();
+
+	const p3 = popen('wg genpsk 2>/dev/null', 'r');
+	const psk = p3 ? trim(p3.read('all')) : '';
+	if (p3) p3.close();
+
+	if (!isValidWgKey(priv) || !isValidWgKey(psk))
+		return null;
+
+	const paths = getTmpKeyPaths();
+	let pub = '';
+	let err = null;
+	try {
+		const f = open(paths.inPath, 'w', 0o600);
+		if (!f) return null;
+		f.write(priv + '\n');
+		f.close();
+		system(['sh', '-c', 'wg pubkey < "$1" > "$2"', '_', paths.inPath, paths.outPath]);
+		const fo = open(paths.outPath, 'r');
+		if (fo) {
+			pub = trim(fo.read('all'));
+			fo.close();
+		}
+	} catch (e) {
+		err = e;
+	}
+	unlink(paths.inPath);
+	unlink(paths.outPath);
+	if (err || !isValidWgKey(pub)) return null;
+	return { priv, pub, psk };
+}
+
+function wgSetPeer(iface, pub, psk, allowedIps, keepalive) {
+	const args = ['wg', 'set', iface, 'peer', pub];
+	let pskPath = null;
+	let rc = -1;
+	try {
+		if (psk && isValidWgKey(psk)) {
+			const paths = getTmpKeyPaths();
+			pskPath = paths.pskPath;
+			const f = open(pskPath, 'w', 0o600);
+			if (f) {
+				f.write(psk + '\n');
+				f.close();
+				push(args, 'preshared-key', pskPath);
+			}
+		}
+		if (allowedIps && length(allowedIps) > 0) {
+			push(args, 'allowed-ips', join(',', allowedIps));
+		}
+		if (keepalive && int(keepalive) > 0) {
+			push(args, 'persistent-keepalive', sprintf('%d', int(keepalive)));
+		}
+		rc = system(args);
+	} catch (e) {
+		rc = -1;
+	}
+	if (pskPath) unlink(pskPath);
+	return rc;
+}
+
+function syncRoutes(iface, allowedIps, add) {
+	if (!allowedIps) return;
+	for (let cidr in allowedIps) {
+		if (!isValidCidr4(cidr)) continue;
+		if (add) {
+			system(['ip', 'route', 'replace', cidr, 'dev', iface]);
+		} else {
+			system(['ip', 'route', 'del', cidr, 'dev', iface]);
+		}
+	}
+}
+
+function getNextFreeIp(uci, iface) {
+	let ifaceCidr = null;
+	const addrs = uci.get('network', iface, 'addresses');
+	if (type(addrs) == 'array') {
+		for (let a in addrs) {
+			if (isValidCidr4(a)) { ifaceCidr = a; break; }
+		}
+	} else if (isValidCidr4(addrs)) {
+		ifaceCidr = addrs;
+	}
+	if (!ifaceCidr) return null;
+
+	const parts = split(ifaceCidr, '/');
+	const baseIpInt = ipToInt(parts[0]);
+	const prefix = length(parts) > 1 ? int(parts[1]) : 24;
+	if (baseIpInt == null || prefix < 16 || prefix > 30) return null;
+
+	const hostBits = 32 - prefix;
+	const hostCount = (1 << hostBits);
+	const mask = (0xffffffff << hostBits) & 0xffffffff;
+	const netAddr = baseIpInt & mask;
+	const bcastAddr = netAddr | (hostCount - 1);
+
+	const used = {};
+	used[baseIpInt] = true;
+
+	uci.foreach('network', `wireguard_${iface}`, (s) => {
+		const ips = s.allowed_ips;
+		const list = type(ips) == 'array' ? ips : (ips ? [ips] : []);
+		for (let c in list) {
+			if (isValidCidr4(c)) {
+				const ipOnly = split(c, '/')[0];
+				const ipInt = ipToInt(ipOnly);
+				if (ipInt != null) used[ipInt] = true;
+			}
+		}
+	});
+
+	for (let candidate = netAddr + 1; candidate < bcastAddr; candidate++) {
+		if (!used[candidate]) {
+			return `${intToIp(candidate)}/32`;
+		}
+	}
+	return null;
+}
+
+function getLiveDump(iface) {
+	const live = {};
+	let serverPub = '';
+	let listenPort = '';
+	const p = popen(`wg show ${iface} dump 2>/dev/null`, 'r');
+	if (!p) return { serverPub, listenPort, live };
+	let first = true;
+	for (let line = p.read('line'); length(line); line = p.read('line')) {
+		const cols = split(rtrim(line, '\n'), '\t');
+		if (first) {
+			first = false;
+			if (length(cols) >= 3) {
+				serverPub = cols[1];
+				listenPort = cols[2];
+			}
+			continue;
+		}
+		if (length(cols) >= 8) {
+			live[cols[0]] = {
+				endpoint: cols[2] == '(none)' ? '' : cols[2],
+				allowed_ips: cols[3] == '(none)' ? [] : split(cols[3], ','),
+				latest_handshake: int(cols[4]),
+				rx_bytes: int(cols[5]),
+				tx_bytes: int(cols[6]),
+				persistent_keepalive: cols[7] == 'off' ? 0 : int(cols[7])
+			};
+		}
+	}
+	p.close();
+	return { serverPub, listenPort, live };
+}
+
+function detectDefaults(uci, iface) {
+	uci.load('wg-oak');
+	let endpoint = uci.get('wg-oak', 'settings', 'endpoint_host') || '';
+	let dns = uci.get('wg-oak', 'settings', 'dns') || '';
+	let mtu = uci.get('wg-oak', 'settings', 'mtu') || '';
+	let allowed_ips = uci.get('wg-oak', 'settings', 'allowed_ips') || '0.0.0.0/0, ::/0';
+
+	if (!endpoint) {
+		uci.load('ddns');
+		uci.foreach('ddns', 'service', (s) => {
+			if (!endpoint && s.enabled == '1' && s.lookup_host) {
+				endpoint = s.lookup_host;
+			}
+		});
+	}
+	if (!endpoint) {
+		const pw = popen("ip -4 addr show dev pppoe-wan 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1", 'r');
+		if (pw) {
+			endpoint = trim(pw.read('all'));
+			pw.close();
+		}
+	}
+	if (!dns) {
+		const addrs = uci.get('network', iface, 'addresses');
+		const first = type(addrs) == 'array' ? addrs[0] : addrs;
+		if (first && isValidCidr4(first)) {
+			dns = split(first, '/')[0];
+		} else {
+			dns = '1.1.1.1';
+		}
+	}
+	if (!mtu) {
+		mtu = uci.get('network', iface, 'mtu') || '1412';
+	}
+	return { endpoint, dns, mtu: `${mtu}`, allowed_ips };
+}
+
+const methods = {
+	getState: {
+		args: { iface: 'iface' },
+		call: function(req) {
+			const uci = cursor();
+			uci.load('network');
+
+			const ifaces = [];
+			uci.foreach('network', 'interface', (s) => {
+				if (s.proto == 'wireguard') push(ifaces, s['.name']);
+			});
+
+			let iface = req.args?.iface;
+			if (!iface || !isValidIface(iface) || !(iface in ifaces)) {
+				iface = length(ifaces) > 0 ? ifaces[0] : 'wg0';
+			}
+
+			const dump = isValidIface(iface) ? getLiveDump(iface) : { serverPub: '', listenPort: '', live: {} };
+			const now = time();
+			const peers = [];
+
+			if (isValidIface(iface)) {
+				uci.foreach('network', `wireguard_${iface}`, (s) => {
+					const pub = s.public_key || '';
+					const st = dump.live[pub];
+					const ips = type(s.allowed_ips) == 'array' ? s.allowed_ips : (s.allowed_ips ? [s.allowed_ips] : []);
+					const disabled = (s.disabled == '1' || s.disabled == 'true');
+					const hs = st ? st.latest_handshake : 0;
+					const connected = (!disabled && hs > 0 && (now - hs) < 180);
+
+					push(peers, {
+						section: s['.name'],
+						name: s.description || s['.name'],
+						public_key: pub,
+						allowed_ips: ips,
+						disabled: disabled,
+						has_private_key: !!(s.private_key && length(s.private_key) > 0),
+						connected: connected,
+						endpoint: st ? st.endpoint : '',
+						latest_handshake: hs,
+						handshake_age: hs > 0 ? (now - hs) : -1,
+						rx_bytes: st ? st.rx_bytes : 0,
+						tx_bytes: st ? st.tx_bytes : 0,
+						persistent_keepalive: int(s.persistent_keepalive || 0)
+					});
+				});
+			}
+
+			const defaults = detectDefaults(uci, iface);
+			const ifaceAddrs = uci.get('network', iface, 'addresses');
+
+			return {
+				interfaces: ifaces,
+				iface: iface,
+				server_public_key: dump.serverPub,
+				listen_port: `${dump.listenPort || uci.get('network', iface, 'listen_port') || ''}`,
+				iface_addresses: type(ifaceAddrs) == 'array' ? ifaceAddrs : (ifaceAddrs ? [ifaceAddrs] : []),
+				defaults: defaults,
+				now: now,
+				peers: peers
+			};
+		}
+	},
+
+	createPeer: {
+		args: { iface: 'iface', name: 'name' },
+		call: function(req) {
+			const iface = req.args?.iface;
+			const rawName = trim(req.args?.name || '');
+			if (!isValidIface(iface) || length(rawName) < 1 || length(rawName) > 64) {
+				return { ok: false, error: 'Nome ou interface inválida.' };
+			}
+			const cleanName = replace(rawName, /[\r\n\t]/g, '');
+
+			if (!acquireLock()) {
+				return { ok: false, error: 'Operação concorrente em andamento, tente novamente.' };
+			}
+
+			let out = { ok: false, error: 'Falha ao criar peer.' };
+			try {
+				const uci = cursor();
+				uci.load('network');
+				if (uci.get('network', iface, 'proto') != 'wireguard') {
+					out = { ok: false, error: 'Interface WireGuard não encontrada.' };
+				} else {
+					const nextIp = getNextFreeIp(uci, iface);
+					if (!nextIp) {
+						out = { ok: false, error: 'Sem IPs livres disponíveis na sub-rede.' };
+					} else {
+						const keys = genFullKeys();
+						if (!keys) {
+							out = { ok: false, error: 'Falha ao gerar chaves WireGuard.' };
+						} else {
+							const sec = uci.add('network', `wireguard_${iface}`);
+							uci.set('network', sec, 'description', cleanName);
+							uci.set('network', sec, 'public_key', keys.pub);
+							uci.set('network', sec, 'private_key', keys.priv);
+							uci.set('network', sec, 'preshared_key', keys.psk);
+							uci.set('network', sec, 'allowed_ips', [nextIp]);
+							uci.set('network', sec, 'route_allowed_ips', '1');
+							uci.set('network', sec, 'persistent_keepalive', '25');
+							uci.commit('network');
+							chmod('/etc/config/network', 0o600);
+
+							wgSetPeer(iface, keys.pub, keys.psk, [nextIp], 25);
+							syncRoutes(iface, [nextIp], true);
+
+							out = { ok: true, section: sec, ip: nextIp };
+						}
+					}
+				}
+			} catch (e) {
+				out = { ok: false, error: `Erro interno: ${e}` };
+			}
+			releaseLock();
+			return out;
+		}
+	},
+
+	togglePeer: {
+		args: { iface: 'iface', section: 'section', disabled: true },
+		call: function(req) {
+			const iface = req.args?.iface;
+			const sec = req.args?.section;
+			const disable = !!req.args?.disabled;
+
+			if (!isValidIface(iface) || !isValidSection(sec)) {
+				return { ok: false, error: 'Parâmetros inválidos.' };
+			}
+
+			const uci = cursor();
+			uci.load('network');
+			if (uci.get('network', sec) != `wireguard_${iface}`) {
+				return { ok: false, error: 'Peer não encontrado.' };
+			}
+
+			const pub = uci.get('network', sec, 'public_key');
+			const psk = uci.get('network', sec, 'preshared_key');
+			const rawIps = uci.get('network', sec, 'allowed_ips');
+			const ips = type(rawIps) == 'array' ? rawIps : (rawIps ? [rawIps] : []);
+			const ka = uci.get('network', sec, 'persistent_keepalive') || 25;
+			const routeAllowed = (uci.get('network', sec, 'route_allowed_ips') != '0');
+
+			if (disable) {
+				uci.set('network', sec, 'disabled', '1');
+				uci.commit('network');
+				chmod('/etc/config/network', 0o600);
+				if (isValidWgKey(pub)) {
+					system(['wg', 'set', iface, 'peer', pub, 'remove']);
+				}
+				syncRoutes(iface, ips, false);
+			} else {
+				uci.delete('network', sec, 'disabled');
+				uci.commit('network');
+				chmod('/etc/config/network', 0o600);
+				if (isValidWgKey(pub)) {
+					wgSetPeer(iface, pub, psk, ips, ka);
+					if (routeAllowed) syncRoutes(iface, ips, true);
+				}
+			}
+			return { ok: true, disabled: disable };
+		}
+	},
+
+	deletePeer: {
+		args: { iface: 'iface', section: 'section' },
+		call: function(req) {
+			const iface = req.args?.iface;
+			const sec = req.args?.section;
+			if (!isValidIface(iface) || !isValidSection(sec)) {
+				return { ok: false, error: 'Parâmetros inválidos.' };
+			}
+
+			const uci = cursor();
+			uci.load('network');
+			if (uci.get('network', sec) != `wireguard_${iface}`) {
+				return { ok: false, error: 'Peer não encontrado.' };
+			}
+
+			const pub = uci.get('network', sec, 'public_key');
+			const rawIps = uci.get('network', sec, 'allowed_ips');
+			const ips = type(rawIps) == 'array' ? rawIps : (rawIps ? [rawIps] : []);
+
+			uci.delete('network', sec);
+			uci.commit('network');
+			chmod('/etc/config/network', 0o600);
+
+			if (isValidWgKey(pub)) {
+				system(['wg', 'set', iface, 'peer', pub, 'remove']);
+			}
+			syncRoutes(iface, ips, false);
+
+			return { ok: true };
+		}
+	},
+
+	getPeerConfig: {
+		args: { iface: 'iface', section: 'section' },
+		call: function(req) {
+			const iface = req.args?.iface;
+			const sec = req.args?.section;
+			if (!isValidIface(iface) || !isValidSection(sec)) {
+				return { ok: false, error: 'Parâmetros inválidos.' };
+			}
+
+			const uci = cursor();
+			uci.load('network');
+			if (uci.get('network', sec) != `wireguard_${iface}`) {
+				return { ok: false, error: 'Peer não encontrado.' };
+			}
+
+			const priv = uci.get('network', sec, 'private_key');
+			if (!priv || length(priv) == 0) {
+				return { ok: false, error: 'Chave privada não armazenada para este peer.' };
+			}
+
+			const psk = uci.get('network', sec, 'preshared_key') || '';
+			const rawIps = uci.get('network', sec, 'allowed_ips');
+			const ips = type(rawIps) == 'array' ? rawIps : (rawIps ? [rawIps] : []);
+			const ka = int(uci.get('network', sec, 'persistent_keepalive') || 25);
+			const dump = getLiveDump(iface);
+			const port = dump.listenPort || uci.get('network', iface, 'listen_port') || '51820';
+			const defaults = detectDefaults(uci, iface);
+
+			let conf = `[Interface]\nPrivateKey = ${priv}\nAddress = ${join(', ', ips)}\nDNS = ${defaults.dns}\nMTU = ${defaults.mtu}\n\n[Peer]\nPublicKey = ${dump.serverPub}\n`;
+			if (length(psk) > 0) {
+				conf += `PresharedKey = ${psk}\n`;
+			}
+			conf += `AllowedIPs = ${defaults.allowed_ips}\nEndpoint = ${defaults.endpoint}:${port}\nPersistentKeepalive = ${ka}\n`;
+
+			return {
+				ok: true,
+				name: uci.get('network', sec, 'description') || sec,
+				config: conf
+			};
+		}
+	},
+
+	saveSettings: {
+		args: { endpoint_host: 'endpoint_host', dns: 'dns', mtu: 'mtu', allowed_ips: 'allowed_ips' },
+		call: function(req) {
+			const uci = cursor();
+			if (!access('/etc/config/wg-oak')) {
+				const f = open('/etc/config/wg-oak', 'w', 0o644);
+				if (f) { f.write("config settings 'settings'\n"); f.close(); }
+			}
+			uci.load('wg-oak');
+			if (!uci.get('wg-oak', 'settings')) {
+				uci.set('wg-oak', 'settings', 'settings');
+			}
+			uci.set('wg-oak', 'settings', 'endpoint_host', trim(req.args?.endpoint_host || ''));
+			uci.set('wg-oak', 'settings', 'dns', trim(req.args?.dns || ''));
+			uci.set('wg-oak', 'settings', 'mtu', trim(req.args?.mtu || '1412'));
+			uci.set('wg-oak', 'settings', 'allowed_ips', trim(req.args?.allowed_ips || '0.0.0.0/0, ::/0'));
+			uci.commit('wg-oak');
+			return { ok: true };
+		}
+	}
+};
+
+return { 'luci.wg_oak': methods };
